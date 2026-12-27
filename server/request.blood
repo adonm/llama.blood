@@ -22,6 +22,15 @@ pub struct Host {
     pub widest: u64
 }
 
+/// OpenAI `tool_choice`: automatic, disabled, required, or one named function.
+@derive(Eq)
+pub enum ToolChoice {
+    Auto
+    None
+    Required
+    Named(str)
+}
+
 /// A checked generation request.
 pub struct Ask {
     pub prompt: Vec<u32>
@@ -34,6 +43,7 @@ pub struct Ask {
     pub usage: bool
     pub tools: ToolStyle
     pub names: Vec<str>
+    pub tool_choice: ToolChoice = ToolChoice.Auto
 }
 
 /// A longer run without a space costs too much time in BPE.
@@ -63,21 +73,24 @@ pub fn need_str(v: std.json.Value, key: str) -> str fails { Refused } {
 }
 
 pub fn opt_bool(v: std.json.Value, key: str) -> bool fails { Refused } {
-    let .Some(x) = field(v, key) else { return false }
+    let .Some(x) = v.get_view(key) else { return false }
+    if x.is_null() { return false }
     let .Some(b) = x.as_bool() else { fail bad("$key must be true or false") }
     b
 }
 
 /// A whole number from 1 to 2^32 - 1, or 0 when the field is absent.
 pub fn opt_count(v: std.json.Value, key: str) -> u32 fails { Refused } {
-    let .Some(x) = field(v, key) else { return 0 }
+    let .Some(x) = v.get_view(key) else { return 0 }
+    if x.is_null() { return 0 }
     let n = x.as_u64() ?? 0
     if n == 0 || n > 4_294_967_295 { fail bad("$key must be a whole number of 1 or more") }
     n.to_u32()
 }
 
 priv fn opt_num(v: std.json.Value, key: str, dflt: f32, lo: f64, hi: f64) -> f32 fails { Refused } {
-    let .Some(x) = field(v, key) else { return dflt }
+    let .Some(x) = v.get_view(key) else { return dflt }
+    if x.is_null() { return dflt }
     let .Some(n) = x.as_f64() else { fail bad("$key must be a number") }
     // The comparison is written so that NaN fails it.
     if !(n >= lo && n <= hi) { fail bad("$key must be from $lo to $hi") }

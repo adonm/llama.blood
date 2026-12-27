@@ -1,23 +1,53 @@
 /// OpenAI `/v1/chat/completions`: JSON in, chunks or one object out.
 namespace llama_blood_server
 
+priv fn tool_choice_of(c: std.json.Value, names: [str]) -> ToolChoice fails { Refused } {
+    if c.as_str() is .Some(s) {
+        match s {
+            "auto" => return ToolChoice.Auto
+            "none" => return ToolChoice.None
+            "required" => {
+                if names.len() == 0 { fail bad("tool_choice \"required\" needs at least one tool") }
+                return ToolChoice.Required
+            }
+            _ => fail bad("tool_choice must be \"auto\", \"none\", \"required\", or a function object")
+        }
+    }
+    if !c.is_object() { fail bad("tool_choice must be a string or an object") }
+    let .Some(kind) = c.get_view("type") else { fail bad("tool_choice object is missing type") }
+    let .Some(kind_s) = kind.as_str() else { fail bad("tool_choice type must be a string") }
+    if kind_s != "function" { fail bad("tool_choice type must be \"function\"") }
+    let .Some(fn_v) = c.get_view("function") else { fail bad("tool_choice function is missing") }
+    if !fn_v.is_object() { fail bad("tool_choice function must be an object") }
+    let .Some(nv) = fn_v.get_view("name") else { fail bad("tool_choice function name is missing") }
+    let .Some(name) = nv.as_str() else { fail bad("tool_choice function name must be a string") }
+    if name.is_empty() { fail bad("tool_choice function name must not be empty") }
+    let known = for n in names { if n == name { break true } } else { false }
+    if !known { fail bad("tool_choice names unknown tool $name") }
+    ToolChoice.Named(name)
+}
+
 /// Checks a request body and builds its prompt.
 pub fn openai_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails { Refused } {
     let tools: Vec<std.json.Value> = []
     let names: Vec<str> = []
-    let off = if field(v, "tool_choice") is .Some(c) { c.as_str() is .Some("none") } else { false }
-    if field(v, "tools") is .Some(list) {
-        if !list.is_array() { fail bad("tools must be a list") }
-        for i in 0u64..list.len() {
-            let .Some(t) = list.at_view(i) else { break }
-            let .Some(f) = field(t, "function") else { fail bad("tools must hold function tools") }
-            let name = need_str(f, "name")?
-            if off { continue }
-            names.push(name)
-            tools.push(t.to_owned())
+    let off = v.get_view("tool_choice") is .Some(c) && !c.is_null() && c.as_str() is .Some("none")
+    if v.get_view("tools") is .Some(list) {
+        if !list.is_null() {
+            if !list.is_array() { fail bad("tools must be a list") }
+            for i in 0u64..list.len() {
+                let .Some(t) = list.at_view(i) else { break }
+                let .Some(f) = t.get_view("function") else { fail bad("tools must hold function tools") }
+                let name = need_str(f, "name")?
+                if off { continue }
+                names.push(name)
+                tools.push(t.to_owned())
+            }
         }
     }
-    let .Some(list) = field(v, "messages") else { fail bad("messages is missing") }
+    let choice = if v.get_view("tool_choice") is .Some(c) && !c.is_null() { tool_choice_of(c, names)? } else { ToolChoice.Auto }
+    let .Some(list) = v.get_view("messages") else { fail bad("messages is missing") }
+    if list.is_null() { fail bad("messages is missing") }
     if !list.is_array() { fail bad("messages must be a list") }
     let call_names: Map<str, str> = Map.new()
     let msgs: Vec<bcpp.ChatMsg> = []
@@ -48,15 +78,16 @@ pub fn openai_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails { Refused
         usage: usage,
         tools: tool_style(h.style, tools.len()),
         names: names,
+        tool_choice: choice,
     }
 }
 
 priv fn openai_tool_name(m: std.json.Value, call_names: Map<str, str>) -> str {
-    if field(m, "name") is .Some(nv) {
+    if m.get_view("name") is .Some(nv) {
         let s = nv.as_str() ?? ""
         if !s.is_empty() { return s }
     }
-    if field(m, "tool_call_id") is .Some(cid) {
+    if m.get_view("tool_call_id") is .Some(cid) {
         if cid.as_str() is .Some(id_s) { return call_names.lookup(id_s) ?? id_s }
     }
     ""
@@ -64,13 +95,14 @@ priv fn openai_tool_name(m: std.json.Value, call_names: Map<str, str>) -> str {
 
 priv fn openai_tool_calls(m: std.json.Value, mut call_names: Map<str, str>) -> Vec<bcpp.ChatCall> fails { Refused } {
     let calls: Vec<bcpp.ChatCall> = []
-    let .Some(list) = field(m, "tool_calls") else { return calls }
+    let .Some(list) = m.get_view("tool_calls") else { return calls }
+    if list.is_null() { return calls }
     if !list.is_array() { fail bad("tool_calls must be a list") }
     for i in 0u64..list.len() {
         let .Some(t) = list.at_view(i) else { break }
-        let .Some(f) = field(t, "function") else { fail bad("tool_calls must hold function calls") }
+        let .Some(f) = t.get_view("function") else { fail bad("tool_calls must hold function calls") }
         let cname = need_str(f, "name")?
-        if field(t, "id") is .Some(cid) {
+        if t.get_view("id") is .Some(cid) {
             if cid.as_str() is .Some(id_s) { call_names.insert(id_s, cname.clone()) }
         }
         let raw = need_str(f, "arguments")?
@@ -83,15 +115,15 @@ priv fn openai_tool_calls(m: std.json.Value, mut call_names: Map<str, str>) -> V
 }
 
 priv fn openai_reasoning_field(m: std.json.Value) -> str {
-    if field(m, "reasoning_content") is .Some(rc) { return rc.as_str() ?? "" }
-    if field(m, "reasoning") is .Some(rc) { return rc.as_str() ?? "" }
+    if m.get_view("reasoning_content") is .Some(rc) { return rc.as_str() ?? "" }
+    if m.get_view("reasoning") is .Some(rc) { return rc.as_str() ?? "" }
     ""
 }
 
 priv fn openai_message(h: Host, m: std.json.Value, mut call_names: Map<str, str>) -> bcpp.ChatMsg fails { Refused } {
     let role = need_str(m, "role")?
     let text: str = ""
-    if field(m, "content") is .Some(c) { text = text_of(c)? }
+    if m.get_view("content") is .Some(c) { text = text_of(c)? }
     match role {
         "system" | "developer" => bcpp.ChatMsg { role: bcpp.ChatRole.System, text: text }
         "user" => bcpp.ChatMsg { role: bcpp.ChatRole.User, text: text }
@@ -135,7 +167,7 @@ priv fn openai_end(mut r: Reply, why: Finish) {
         .Length => "length"
         .Error(message) => {
             let e = error_json(Api.OpenAi, 500, message)
-            r.out.push_str(if r.stream { "data: $e\n\ndata: [DONE]\n\n" } else { e })
+            r.out.push_str(if r.stream { "event: error\ndata: $e\n\n" } else { e })
             return
         }
     }

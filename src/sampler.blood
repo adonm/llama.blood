@@ -143,9 +143,18 @@ pub fn Sampler.dist(s: Sampler, mut logits: Vec<f32>) -> Vec<Cand> fails { GpuEr
         apply_repeat_penalty(s.recent, p.repeat_penalty, mut logits)
     }
     if p.temperature <= 0.0f32 {
-        let one = top(logits, 1)
-        if banned(one[0].logit) { fail GpuError { message: "every token is banned, so none can be drawn" } }
-        one[0].p = 1.0f32
+        // Greedy: one scan, ties to the lower ID, same as `top(logits, 1)`.
+        let best_id = 0u32
+        let best = logits[0]
+        for i in 1u64..n {
+            let x = logits[i]
+            if x > best {
+                best = x
+                best_id = i.to_u32()
+            }
+        }
+        if banned(best) { fail GpuError { message: "every token is banned, so none can be drawn" } }
+        let one: Vec<Cand> = [Cand { id: best_id, logit: best, p: 1.0f32 }]
         return one
     }
     let k = if p.top_k == 0 || p.top_k.to_u64() > n { n } else { p.top_k.to_u64() }

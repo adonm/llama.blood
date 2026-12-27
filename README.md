@@ -154,16 +154,16 @@ The tables come from the files in `bench/results/`, which also hold the exact co
 
 ### Intel Arc B390 (Vulkan 1.3 BDA + XMX + DFlash2)
 
-`Muse-Glimmer-1.5-30B-INT4-Q4_K` (15.7 GB) + `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K` (5-layer DFlash2 drafter) on Intel Panther Lake Arc B390 (12 Xe3 cores, 62 GiB unified memory). See [docs/VULKAN_DFLASH.md](docs/VULKAN_DFLASH.md) for architecture and tuning details.
+`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (15.7 GB) + `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (2.8B, 5 layers) on Intel Panther Lake Arc B390 (12 Xe3 cores, 62 GiB unified memory). See [docs/VULKAN_DFLASH.md](docs/VULKAN_DFLASH.md) for architecture and tuning details.
 
 ![Intel Arc B390 Vulkan benchmark comparison](docs/assets/arc-b390-bench.svg)
 
 | Workload | `llama.blood` Vulkan | `llama.cpp` Vulkan |
 |---|---:|---:|
-| Prefill (`pp161` peak / sustained) | **84.6 / 62.1 tok/s** | 51.6 tok/s (`KHR_coopmat`) |
-| Base decode (novel prose) | **3.9–4.3 tok/s** | 2.82 tok/s |
-| DFlash2 decode (code refactor, 256 tok) | **10.3 tok/s** (`78%` accept) | 11.1 tok/s |
-| DFlash2 decode (novel prose / reasoning) | **4.2–5.4 tok/s** (up to `15/15` block hits) | — |
+| Prefill (`pp241` / `pp151`) | **93.4 / 83.6 tok/s** | 51.6 tok/s (`KHR_coopmat`) |
+| Base decode (no drafter) | **5.1 tok/s** (~80 GB/s DRAM) | 2.82 tok/s |
+| DFlash2 decode (code refactor, 128 tok) | **15.3 tok/s** (95% accept, `35.9 ms` draft) | 11.1 tok/s |
+| DFlash2 decode (novel prose / reasoning) | **8.9 tok/s** (5.8 tok/step, `44.3 ms` draft) | — |
 
 ### NVIDIA H100
 
@@ -403,9 +403,9 @@ Any API key works. [Use it from your tools](#use-it-from-your-tools) has the set
 | `POST /v1/messages/count_tokens` | Prompt size in tokens |
 | `GET /v1/models`, `GET /health` | The loaded model, and the number of running and waiting requests |
 
-Flags: `--ctx 8192` (longest prompt), `--tail 1024` (private tokens per request), `--agents 16` (requests that run at once), `--chat-template`, `--no-think`, `--allow-origin URL`, and `--kv-cache-dir DIR` with `--kv-cache-size GB` (below).
+Flags: `--ctx 8192` (longest prompt), `--tail 1024` (private tokens per request), `--agents 16` (requests that run at once), `--join-ms 5` (how long an idle engine waits to batch new requests; `0` disables), `--chat-template`, `--no-think`, `--allow-origin URL`, and `--kv-cache-dir DIR` with `--kv-cache-size GB` (below).
 
-**How requests share the GPU.** Requests that arrive within 5 ms of each other and start with the same tokens run together, and read the shared part together, up to 8 requests per read. A later request joins them when it starts with the same shared part and has at most 256 tokens after it. Every other request waits for the running group to end. Two cases to know:
+**How requests share the GPU.** Requests that arrive within `--join-ms` (default 5 ms) of each other and start with the same tokens run together, and read the shared part together, up to 8 requests per read. A later request joins them when it starts with the same shared part and has at most 256 tokens after it. Every other request waits for the running group to end. Two cases to know:
 
 - A request that starts alone shares nearly its whole prompt with nobody, so a request with a different question waits for it, even when both have the same system prompt.
 - Agents with long private histories take turns.
@@ -413,9 +413,9 @@ Flags: `--ctx 8192` (longest prompt), `--tail 1024` (private tokens per request)
 **Limits**
 
 - The prompt tokens after the shared part and the reply together fit in `--tail`, so a reply has at most 1,024 tokens by default. Longer ones end with `length` or `max_tokens`. A larger `--tail` takes more memory for each agent.
-- `tool_choice` `"none"` works. Any other value acts as `"auto"`.
+- OpenAI `tool_choice` accepts `"auto"`, `"none"`, `"required"`, and `{"type":"function","function":{"name":"..."}}`. Invalid values, unknown tool names, and `"required"` without tools get a 400 error. Tool selection is otherwise left to the model.
 - Text only. A request with an image gets a 400 error.
-- A GPU error after the reply has begun arrives as an error in the body, with status 200.
+- Validation and admission errors return their 4xx/5xx status before the stream starts. A GPU error after the reply has begun arrives as an `event: error` SSE event (or error JSON for a non-streaming reply) with status 200.
 - `/health` can wait for one prefill chunk while a long prompt is read.
 
 **Safety.** The server listens on `127.0.0.1` only and has no option to change that. It refuses a foreign `Host` header, any browser `Origin` that `--allow-origin` does not name, a POST that is not `application/json`, and bodies over 16 MiB. It never logs prompts.

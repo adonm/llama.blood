@@ -255,6 +255,52 @@ test "Anthropic replies have the documented shape" {
     assert text_at(j, ["content", "1", "input", "x"]) == "1"
 }
 
+test "OpenAI stream errors are structured SSE error events" {
+    let r = Reply.new(Api.OpenAi, true, true, "t", "m", 7, 5)
+    r.begin()
+    r.event(Ev.Text("hi"))
+    r.made = 1
+    r.end(Finish.Error("gpu lost"))
+    let text = r.out.to_str()?
+    assert text.contains("event: error\ndata: ")
+    assert !text.ends_with("data: [DONE]\n\n")
+    let v = stream_json(r)?
+    let last = v[v.len() - 1]
+    assert text_at(last, ["error", "message"]) == "gpu lost"
+    assert text_at(last, ["error", "type"]) == "server_error"
+    let one = Reply.new(Api.OpenAi, false, false, "t", "m", 7, 5)
+    one.begin()
+    one.event(Ev.Text("hi"))
+    one.end(Finish.Error("gpu lost"))
+    let j = std.json.Value.parse(one.out.to_str()?)?
+    assert text_at(j, ["error", "message"]) == "gpu lost"
+    assert text_at(j, ["error", "type"]) == "server_error"
+}
+
+test "OpenAI tool_choice accepts auto, none, required, and named functions" {
+    let names: Vec<str> = ["get_weather", "now"]
+    assert tool_choice_of(std.json.Value.parse("\"auto\"")?, names)? == ToolChoice.Auto
+    assert tool_choice_of(std.json.Value.parse("\"none\"")?, names)? == ToolChoice.None
+    assert tool_choice_of(std.json.Value.parse("\"required\"")?, names)? == ToolChoice.Required
+    let picked = tool_choice_of(std.json.Value.parse("{\"type\":\"function\",\"function\":{\"name\":\"now\"}}")?, names)?
+    assert picked == ToolChoice.Named("now")
+    let empty: Vec<str> = []
+    let req_v = std.json.Value.parse("\"required\"")?
+    let none_req = try { let _c = tool_choice_of(req_v, empty)?; "ok" } catch { Refused { message, .. } => message }
+    assert none_req.contains("needs at least one tool")
+    for bad_text in ["\"bogus\"", "3", "[]", "{}", "{\"type\":\"tool\"}", "{\"type\":\"function\"}",
+        "{\"type\":\"function\",\"function\":{}}", "{\"type\":\"function\",\"function\":{\"name\":3}}",
+        "{\"type\":\"function\",\"function\":{\"name\":\"\"}}",
+        "{\"type\":\"function\",\"function\":{\"name\":\"missing\"}}"] {
+        let bv = std.json.Value.parse(bad_text)?
+        let msg = try { let _c = tool_choice_of(bv, names)?; "ok" } catch { Refused { message, .. } => message }
+        assert msg != "ok"
+    }
+    let missing_v = std.json.Value.parse("{\"type\":\"function\",\"function\":{\"name\":\"missing\"}}")?
+    let missing = try { let _c = tool_choice_of(missing_v, names)?; "ok" } catch { Refused { message, .. } => message }
+    assert missing.contains("unknown tool missing")
+}
+
 test "context_room caps replies at trained context and rejects full prompts" {
     assert context_room(40960, 1024, 0)? == 1024
     assert context_room(40000, 1024, 40960)? == 960

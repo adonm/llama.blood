@@ -68,7 +68,7 @@ We verified that Claude Code connects and gets a reply from Qwen3 4B. That test 
 
 ## Batch requests over HTTP
 
-Put shared instructions and files first. Send the questions together. An idle server waits 5 ms to collect requests. It compares tokens from the start and leaves at least one token private per request.
+Put shared instructions and files first. Send the questions together. An idle server waits 5 ms to collect requests (`--join-ms`, or `0` to disable). It compares tokens from the start and leaves at least one token private per request.
 
 To batch together, each request must have at most 256 tokens after the shared part, and those tokens must fit in the configured tail. A late arrival also needs a free slot and an exact match for the running group’s entire shared prefix. If a request started alone, that prefix can include almost all of its question.
 
@@ -95,6 +95,7 @@ The default limit is 20 GB. The server evicts the least recently used files firs
 | `--ctx` | 8192 | Maximum input tokens per request. The model’s declared context can lower this limit. |
 | `--tail` | 1024 | Private cache slots per request. A longer private prompt leaves less space for the reply. |
 | `--agents` | 16 | Allow 1 to 16 requests to run together. |
+| `--join-ms` | 5 | How long an idle engine waits to collect requests for the first batch; 0 disables. |
 | `--chat-template` | Detect from GGUF | Choose a template by name. A template alone can’t add a model architecture. |
 | `--no-think` | Off | Skip Qwen3’s thinking preamble. |
 | `--allow-origin` | None | Repeat for each browser origin you trust. |
@@ -115,8 +116,8 @@ The default limit is 20 GB. The server evicts the least recently used files firs
 
 - A private ending of P tokens leaves at most `tail - P + 1` output tokens. The final token needs no cache slot. The request’s own output limit can stop it earlier.
 - A reply also stops at the model’s trained context length. A prompt that fills it gets HTTP 400.
-- Send text only. Images return HTTP 400. To disable tools, use `"tool_choice": "none"` for OpenAI or `"tool_choice": {"type":"none"}` for Anthropic. Other choices leave selection to the model.
-- Check the response body even on HTTP 200. An error can arrive after streaming starts.
+- Send text only. Images return HTTP 400. For OpenAI, `tool_choice` accepts `"auto"`, `"none"`, `"required"`, and `{"type":"function","function":{"name":"..."}}`; invalid values, unknown tool names, and `"required"` without tools get HTTP 400. For Anthropic, use `"tool_choice": {"type":"none"}` to disable tools. Selection is otherwise left to the model.
+- Validation errors return 4xx before streaming. Check the response body even on HTTP 200: a GPU error after streaming starts arrives as an `event: error` SSE event (and an error object in non-streaming JSON).
 
 ## Local access
 

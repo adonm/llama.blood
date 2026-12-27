@@ -282,15 +282,61 @@ priv fn rank_of(tok: Tokenizer, key: Vec<u8>) -> u32 {
     tok.rank.lookup(key) ?? NO_RANK
 }
 
-/// The rank of parts `k` and `k + 1` of `word` joined. `key` is scratch space.
-priv fn pair_rank(tok: Tokenizer, word: [u8], ends: [u64], k: u64, mut key: Vec<u8>) -> u32 {
-    let st = if k == 0 { 0u64 } else { ends[k - 1] }
+priv const NO_NODE: u64 = std.u64.MAX
+
+@derive(Copy)
+priv struct BpeEntry { rank: u32, left: u64, right: u64, right_end: u64 }
+
+priv fn bpe_before(a: BpeEntry, b: BpeEntry) -> bool {
+    a.rank < b.rank || (a.rank == b.rank && a.left < b.left)
+}
+
+priv fn bpe_heap_push(mut h: Vec<BpeEntry>, e: BpeEntry) {
+    h.push(e)
+    let i = h.len() - 1
+    while i > 0 {
+        let p = (i - 1) / 2
+        if !bpe_before(h[i], h[p]) { break }
+        let t = h[i]
+        h[i] = h[p]
+        h[p] = t
+        i = p
+    }
+}
+
+priv fn bpe_heap_pop(mut h: Vec<BpeEntry>) -> BpeEntry {
+    let top = h[0]
+    let last = h.pop() ?? top
+    if !h.is_empty() {
+        h[0] = last
+        let n = h.len()
+        let i: u64 = 0
+        loop {
+            let l = 2 * i + 1
+            if l >= n { return top }
+            let r = l + 1
+            let m = if r < n && bpe_before(h[r], h[l]) { r } else { l }
+            if !bpe_before(h[m], h[i]) { return top }
+            let t = h[i]
+            h[i] = h[m]
+            h[m] = t
+            i = m
+        }
+    }
+    top
+}
+
+/// The rank of the concatenation of adjacent active parts `left` and `right`, whose bytes are
+/// `word[left..end[right]]` because node IDs stay at each part's first byte.
+priv fn pair_rank(tok: Tokenizer, word: [u8], ends: [u64], left: u64, right: u64, mut key: Vec<u8>) -> u32 {
     key.clear()
-    for i in st..ends[k + 1] { key.push(word[i]) }
+    for i in left..ends[right] { key.push(word[i]) }
     rank_of(tok, key)
 }
 
 /// BPE on one pre-token: merge the adjacent pair with the lowest ID until none merges.
+/// A linked list of active parts and a min-heap keep each merge near `O(log n)` instead of
+/// shifting arrays and rescanning every pair.
 priv fn bpe(tok: Tokenizer, word: [u8], mut out: Vec<u32>) {
     let key: Vec<u8> = []
     for b in word { key.push(b) }
@@ -299,32 +345,55 @@ priv fn bpe(tok: Tokenizer, word: [u8], mut out: Vec<u32>) {
         out.push(whole)
         return
     }
-    // ends[k] is where part k stops; part k starts at ends[k - 1] (or 0).
-    let ends: Vec<u64> = []
-    for i in 1u64..=word.len() { ends.push(i) }
-    // ranks[k] is the rank of parts k and k + 1 joined. A merge changes at most two of them.
-    let ranks: Vec<u32> = []
-    for k in 0u64..ends.len() - 1 { ranks.push(pair_rank(tok, word, ends, k, mut key)) }
-    while ends.len() > 1 {
-        let best = NO_RANK
-        let at: u64 = 0
-        for k in 0u64..ranks.len() {
-            if ranks[k] < best {
-                best = ranks[k]
-                at = k
+    let n = word.len()
+    if n < 2 { return }
+    let ends: Vec<u64> = Vec.with_capacity(n)
+    let nexts: Vec<u64> = Vec.with_capacity(n)
+    let prevs: Vec<u64> = Vec.with_capacity(n)
+    let live: Vec<bool> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        ends.push(i + 1)
+        nexts.push(if i + 1 < n { i + 1 } else { NO_NODE })
+        prevs.push(if i > 0 { i - 1 } else { NO_NODE })
+        live.push(true)
+    }
+    let heap: Vec<BpeEntry> = []
+    for k in 0u64..n - 1 {
+        let r = pair_rank(tok, word, ends, k, k + 1, mut key)
+        if r != NO_RANK {
+            bpe_heap_push(mut heap, BpeEntry { rank: r, left: k, right: k + 1, right_end: ends[k + 1] })
+        }
+    }
+    while !heap.is_empty() {
+        let e = bpe_heap_pop(mut heap)
+        // Stale entries point at a merged/deactivated part or an extended right part.
+        if !live[e.left] || !live[e.right] || nexts[e.left] != e.right || ends[e.right] != e.right_end { continue }
+        live[e.right] = false
+        ends[e.left] = ends[e.right]
+        let after = nexts[e.right]
+        nexts[e.left] = after
+        if after != NO_NODE { prevs[after] = e.left }
+        let before = prevs[e.left]
+        if before != NO_NODE {
+            let r = pair_rank(tok, word, ends, before, e.left, mut key)
+            if r != NO_RANK {
+                bpe_heap_push(mut heap, BpeEntry { rank: r, left: before, right: e.left, right_end: ends[e.left] })
             }
         }
-        if best == NO_RANK { break }
-        let _ = try ends.remove(at)
-        let _ = try ranks.remove(at)
-        if at < ranks.len() { ranks[at] = pair_rank(tok, word, ends, at, mut key) }
-        if at > 0 { ranks[at - 1] = pair_rank(tok, word, ends, at - 1, mut key) }
+        if after != NO_NODE {
+            let r = pair_rank(tok, word, ends, e.left, after, mut key)
+            if r != NO_RANK {
+                bpe_heap_push(mut heap, BpeEntry { rank: r, left: e.left, right: after, right_end: ends[after] })
+            }
+        }
     }
-    for k in 0u64..ends.len() {
-        let st = if k == 0 { 0u64 } else { ends[k - 1] }
+    let k: u64 = 0
+    while k != NO_NODE {
+        let stop = ends[k]
         key.clear()
-        for i in st..ends[k] { key.push(word[i]) }
+        for i in k..stop { key.push(word[i]) }
         out.push(rank_of(tok, key))
+        k = nexts[k]
     }
 }
 
@@ -475,9 +544,23 @@ pub fn Tokenizer.encode(tok: Tokenizer, text: str, add_bos: bool) -> Vec<u32> {
     if add_bos { out.push(tok.bos) }
     let b = std.bytes.of_str(text)
     let n = b.len()
+    if n == 0 || tok.special.is_empty() {
+        encode_plain(tok, b, 0, n, mut out)
+        return out
+    }
+    // Most bytes cannot start a special token; one byte mask skips scanning the list for them.
+    let starts: [bool; 256] = [false; 256]
+    for id in tok.special {
+        let t = tok.vocab[id.to_u64()]
+        if !t.is_empty() { starts[t[0].to_u64()] = true }
+    }
     let plain: u64 = 0
     let i: u64 = 0
     while i < n {
+        if !starts[b[i].to_u64()] {
+            i += utf8_len(b[i])
+            continue
+        }
         // The longest special token that starts here wins.
         let hit_len: u64 = 0
         let hit_id: u32 = 0

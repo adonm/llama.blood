@@ -39,6 +39,7 @@ pub fn anthropic_ask(h: Host, v: std.json.Value, clock: u64, count: bool) -> Ask
         usage: false,
         tools: tool_style(h.style, tools.len()),
         names: names,
+        tool_choice: ToolChoice.Auto,
     }
 }
 

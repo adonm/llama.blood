@@ -2,6 +2,32 @@ namespace bcpp
 
 priv const TOK_M1: str = "models/l32-1b-q4_0.gguf"
 
+/// A tiny byte vocabulary plus the listed merged tokens and special token `<x>` when asked.
+priv fn toy_tok(merges: [str], merge_ids: [u32], with_special: bool) -> Tokenizer {
+    let vocab: Vec<Vec<u8>> = []
+    let rank: Map<Vec<u8>, u32> = Map.new()
+    for b in 0u32..256 {
+        let one: Vec<u8> = [b.to_u8()]
+        rank.insert(one.clone(), b)
+        vocab.push(move one)
+    }
+    for i in 0u64..merges.len() {
+        let key = std.bytes.of_str(merges[i])
+        rank.insert(key.clone(), merge_ids[i])
+        vocab.push(key)
+    }
+    let special: Vec<u32> = []
+    if with_special {
+        let key = std.bytes.of_str("<x>")
+        special.push(vocab.len().to_u32())
+        vocab.push(key)
+    }
+    Tokenizer {
+        rank: rank, vocab: vocab, special: special, bos: 1u32, eos: 2u32, add_bos: false,
+        max_digits: 3, o200k: false, eog: [2u32],
+    }
+}
+
 priv fn ids_eq(got: [u32], want: [u32]) -> bool {
     if got.len() != want.len() { return false }
     for i in 0u64..got.len() { if got[i] != want[i] { return false } }
@@ -100,6 +126,21 @@ test "the stream decoder replaces bad bytes" {
     let cut: Vec<u8> = [0xE6u8, 0x97]
     assert d.push(cut) == ""
     assert d.finish() == "\u{FFFD}\u{FFFD}"
+}
+
+test "BPE merges follow the lowest rank and the earliest tie" {
+    let tok = toy_tok(["aa"], [256u32], false)
+    assert ids_eq(tok.encode_text("aaaa"), [256u32, 256])
+    let tok2 = toy_tok(["bc", "bcd", "ab", "abcd"], [256u32, 257, 258, 259], false)
+    assert ids_eq(tok2.encode_text("abcd"), [259u32])
+    let tok3 = toy_tok(["ab", "bc", "abc"], [256u32, 257, 258], false)
+    assert ids_eq(tok3.encode_text("abc"), [258u32])
+}
+
+test "special tokens only scan text where they can start" {
+    let tok = toy_tok(["bc"], [256u32], true)
+    assert ids_eq(tok.encode("<x>abc", false), [257u32, 97, 256])
+    assert ids_eq(tok.encode_text("<x>abc"), [60u32, 120, 62, 97, 256])
 }
 
 test "a very long word is encoded in reasonable time" {

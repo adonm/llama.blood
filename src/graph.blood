@@ -381,10 +381,12 @@ priv fn Graph.put_prefill(mut gr: Graph, chunk: [u32], pos0: u32) needs { GpuSys
     let d = gr.config.head_dim
     let n = chunk.len().to_u32()
     gr.put_u32s(gr.tokens, chunk)?
-    let ps: Vec<u32> = [pos0 + i for i in 0u32..n]
-    gr.put_u32s(gr.pos, ps)?
-    let rb: Vec<u32> = [(pos0 + i) * d for i in 0u32..n]
-    gr.put_u32s(gr.row_base, rb)?
+    gr.io.clear()
+    for i in 0u32..n { gr.io.push_u32_le(pos0 + i) }
+    gr.pos.write(0, gr.io)?
+    gr.io.clear()
+    for i in 0u32..n { gr.io.push_u32_le((pos0 + i) * d) }
+    gr.row_base.write(0, gr.io)?
 }
 
 /// Runs `tokens` at positions `prefix_len..` and stores only their K and V in the shared cache.

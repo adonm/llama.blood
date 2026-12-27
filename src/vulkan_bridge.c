@@ -488,6 +488,7 @@ int32_t bc_library_new(uint64_t dev, uint64_t *out_lib) {
     bc_dev *d = bc_get(dev, BC_DEV);
     if (!d) return bc_fail("invalid device handle");
 #if !BC_HAVE_KERNELS
+    (void)out_lib;
     return bc_fail("Vulkan kernels not compiled: run bash tools/build_vulkan.sh first");
 #else
     bc_lib *l = calloc(1, sizeof *l);

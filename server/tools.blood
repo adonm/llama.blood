@@ -395,44 +395,47 @@ pub fn parse_bare(text: str, names: Vec<str>) -> Vec<Ev> {
 /// `v` as Python's `json.dumps` writes it, which is what chat templates use: on one line when
 /// `indent` is 0, else indented by `indent` spaces per level.
 pub fn json_text(v: std.json.Value, indent: u64) -> str {
-    let out: str = ""
+    let out = std.bytes.Bytes.new()
     put_json(v, indent, 0, mut out)
-    out
+    out.into_str_lossy()
 }
 
-priv fn put_line(indent: u64, depth: u64, mut out: str) {
+priv fn put_line(indent: u64, depth: u64, mut out: std.bytes.Bytes) {
     if indent == 0 { return }
-    out.push("\n")
-    for _i in 0u64..indent * depth { out.push(" ") }
+    out.push_str("\n")
+    for _i in 0u64..indent * depth { out.push_str(" ") }
 }
 
-priv fn put_json(v: std.json.Value, indent: u64, depth: u64, mut out: str) {
+priv fn put_json(v: std.json.Value, indent: u64, depth: u64, mut out: std.bytes.Bytes) {
     let sep: str = if indent == 0 { ", " } else { "," }
     match v {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Number { .. } => out.push_str(v.encode())
+        .Str(s) => std.json.push_str(mut out, s)
         .List { items } => {
-            if items.len() == 0 { out.push("[]"); return }
-            out.push("[")
+            if items.len() == 0 { out.push_str("[]"); return }
+            out.push_str("[")
             for i in 0u64..items.len() {
-                if i > 0 { out.push(sep) }
+                if i > 0 { out.push_str(sep) }
                 put_line(indent, depth + 1, mut out)
                 put_json(items[i], indent, depth + 1, mut out)
             }
             put_line(indent, depth, mut out)
-            out.push("]")
+            out.push_str("]")
         }
         .Object { keys, values } => {
-            if keys.len() == 0 { out.push("{}"); return }
-            out.push("{")
+            if keys.len() == 0 { out.push_str("{}"); return }
+            out.push_str("{")
             for i in 0u64..keys.len() {
-                if i > 0 { out.push(sep) }
+                if i > 0 { out.push_str(sep) }
                 put_line(indent, depth + 1, mut out)
-                out.push(std.json.encode<str>(keys[i]))
-                out.push(": ")
+                std.json.push_str(mut out, keys[i])
+                out.push_str(": ")
                 put_json(values[i], indent, depth + 1, mut out)
             }
             put_line(indent, depth, mut out)
-            out.push("}")
+            out.push_str("}")
         }
-        _ => out.push(v.encode())
     }
 }

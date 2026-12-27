@@ -71,6 +71,10 @@ pub struct Engine {
     pub draft_p_min: f32
     /// Optional DFlash2 neural drafter, loaded when `--draft-model` is given.
     pub dflash: Option<bcpp.DFlash>
+    /// How long an idle engine waits for more requests to batch with the first (default 5 ms).
+    pub join_ns: u64
+    /// The model's vocabulary size, to refuse out-of-range tokens before touching the GPU.
+    pub n_vocab: u32
 }
 
 /// What a decode step feeds one row.
@@ -131,24 +135,33 @@ pub fn context_room(prompt_len: u64, req_limit: u32, trained: u32) -> u32 fails 
 
 /// Queues a request under the unique `id`.
 pub fn Engine.add(mut en: Engine, id: u64, api: Api, move a: Ask, created: i64) fails { Refused } {
+    let Ask { prompt, max_tokens, sp, stops, stream, usage, tools, names, .. } = move a
     if en.gens.len() >= MAX_LIVE { fail Refused { status: 503, message: "the server already has $MAX_LIVE requests" } }
-    let req_limit = if a.max_tokens == 0 { std.u32.MAX } else { a.max_tokens }
-    let limit = context_room(a.prompt.len(), req_limit, en.trained)?
+    if prompt.is_empty() { fail bad("the prompt is empty") }
+    if prompt.len() > en.host.ctx.to_u64() {
+        fail bad("the prompt has ${prompt.len()} tokens, more than the context size of ${en.host.ctx}")
+    }
+    for t in prompt {
+        if t >= en.n_vocab { fail bad("token $t is outside the model's vocabulary of ${en.n_vocab} tokens") }
+    }
+    let req_limit = if max_tokens == 0 { std.u32.MAX } else { max_tokens }
+    let limit = context_room(prompt.len(), req_limit, en.trained)?
     let sampler: Option<bcpp.Sampler> = .None
-    if !a.sp.is_plain_greedy() {
-        let s = bcpp.Sampler.new(a.sp)
-        for t in a.prompt { s.accept(t) }
+    if !sp.is_plain_greedy() {
+        let s = bcpp.Sampler.new(sp)
+        for t in prompt { s.accept(t) }
         sampler = .Some(move s)
     }
-    let reply = Reply.new(api, a.stream, a.usage, "${en.boot}_$id", en.host.model, created, a.prompt.len())
+    let reply = Reply.new(api, stream, usage, "${en.boot}_$id", en.host.model, created, prompt.len())
     reply.begin()
+    let hist = prompt.clone()
     en.gens.push(Gen {
         id: id, phase: Phase.Waiting,
         limit: limit,
-        prompt: a.prompt.clone(),
-        hist: a.prompt.clone(),
+        prompt: prompt,
+        hist: hist,
         arrived: std.perf.now_ns(), slot: 0, fed: 0, last: 0, sampler: move sampler, dec: bcpp.Utf8Decoder.new(),
-        filter: Filter.new(a.stops.clone(), a.tools, a.names.clone()), reply: move reply, sent: 0, seen: 0,
+        filter: Filter.new(stops, tools, names), reply: move reply, sent: 0, seen: 0,
     })
 }
 
@@ -202,14 +215,11 @@ priv fn Engine.step(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Std
 /// Starts the oldest request and those that fit with it. False while it still waits for company.
 priv fn Engine.start_group(mut en: Engine, now: u64) -> bool {
     let waiting: Vec<u64> = []
-    let prompts: Vec<Vec<u32>> = []
     for i in 0u64..en.gens.len() {
-        if en.gens[i].phase == Phase.Waiting {
-            waiting.push(i)
-            prompts.push(en.gens[i].prompt.clone())
-        }
+        if en.gens[i].phase == Phase.Waiting { waiting.push(i) }
     }
-    if waiting.is_empty() || now - en.gens[waiting[0]].arrived < COALESCE_NS { return false }
+    if waiting.is_empty() || now - en.gens[waiting[0]].arrived < en.join_ns { return false }
+    let prompts: Vec<Vec<u32>> = [en.gens[i].prompt.clone() for i in waiting]
     let (picked, share) = plan_group(prompts, en.slots.len(), en.rest_max())
     // Keep the part of the cache that this group needs too.
     let had = en.gr.prefix_len.to_u64()
