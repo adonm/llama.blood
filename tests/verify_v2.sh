@@ -1,20 +1,28 @@
 #!/usr/bin/env bash
-# Run from the repo root: bash tests/verify_v2.sh pr1|pr2|pr3a|pr4a|pr4b|pr5a|pr5b
+# Run from the repo root: bash tests/verify_v2.sh [--clean] pr1|pr2|pr3a|pr4a|pr4b|pr5a|pr5b
 # Every stage first runs the frozen `bash tests/verify.sh m5`, then the zero-network seal check,
 # then its own checks. Raw output goes to verify-output/. The last line is PASS or FAIL.
 # Run one stage at a time: two GPU jobs at once distort the speed numbers.
+# Caller environment (e.g. BLOOD_LIBLLVM, BLOOD_JOBS) is preserved without artificial pins.
+# Incremental build receipts are reused by default; pass `--clean` or `CLEAN=1` to delete
+# pre-existing binaries up front.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 export PATH="$HOME/.blood/bin:$PATH"
 M1=models/l32-1b-q4_0.gguf
 M3=models/l32-3b-q4_0.gguf
+CLEAN="${CLEAN:-0}"
+VERIFY_M5_RAN=0
 run() { printf '\n$ %s\n' "$*"; "$@" || { echo "FAILED: $*"; exit 1; }; }
 py() { run bash tests/py.sh "$@"; }
 
 base() {
-  # Old binaries go first, so a failed build cannot leave a stale one behind.
-  run rm -f blood_cpp gate0_run gate1_run
+  if [ "$CLEAN" = "1" ]; then
+    # Opt-in clean rebuild: remove old binaries before running the frozen suite.
+    run rm -f blood_cpp gate0_run gate1_run
+  fi
   run bash tests/verify.sh m5
+  VERIFY_M5_RAN=1
   run bash tests/check_seal.sh
   run blood build gate1.main --release -o gate1_run
 }
@@ -56,7 +64,9 @@ pr3a() {
   py tests/check_agents_v2.py models/qwen3-4b-q4_k_m.gguf
 }
 pr4a() {
-  run rm -f llama-blood-server
+  if [ "$CLEAN" = "1" ]; then
+    run rm -f llama-blood-server
+  fi
   base
   run blood test server
   run blood build llama_blood_server.main --release -o llama-blood-server
@@ -68,10 +78,16 @@ pr4a() {
     python -u tests/check_server.py "$M1" models/qwen3-0.6b-q4_k_m.gguf models/l32-3b-q4_k_m.gguf
 }
 pr4b() {
-  run rm -f llama-blood-server
+  if [ "$CLEAN" = "1" ]; then
+    run rm -f llama-blood-server
+  fi
   base
-  run blood test src -k "import"
-  run blood test src -k "copy_from"
+  # `verify.sh m5` already ran `blood test src`; only run the targeted KV-store
+  # subsets directly if that step was not executed.
+  if [ "$VERIFY_M5_RAN" != "1" ]; then
+    run blood test src -k "import"
+    run blood test src -k "copy_from"
+  fi
   run blood test server
   run blood build llama_blood_server.main --release -o llama-blood-server
   run bash tests/check_seal.sh llama-blood-server
@@ -82,7 +98,9 @@ pr4b() {
 }
 # The Mac half. The Linux and CUDA half is `modal run bench/modal_cuda.py::cpu` and `::gpu`.
 pr5a() {
-  run rm -f llama-blood-server
+  if [ "$CLEAN" = "1" ]; then
+    run rm -f llama-blood-server
+  fi
   base
   run blood test server
   run blood build llama_blood_server.main --release -o llama-blood-server
@@ -92,8 +110,23 @@ pr5a() {
 # PR 5B changed only the CUDA side, so its Mac half is the same.
 pr5b() { pr5a; }
 
-stage="${1:-}"
-case "$stage" in pr1|pr2|pr3a|pr4a|pr4b|pr5a|pr5b) ;; *) echo "usage: bash tests/verify_v2.sh pr1|pr2|pr3a|pr4a|pr4b|pr5a|pr5b"; exit 2 ;; esac
+usage() {
+  echo "usage: bash tests/verify_v2.sh [--clean] pr1|pr2|pr3a|pr4a|pr4b|pr5a|pr5b"
+  exit 2
+}
+
+stage=""
+for arg in "$@"; do
+  case "$arg" in
+    --clean) CLEAN=1 ;;
+    pr1|pr2|pr3a|pr4a|pr4b|pr5a|pr5b)
+      [ -z "$stage" ] || usage
+      stage="$arg"
+      ;;
+    *) usage ;;
+  esac
+done
+[ -n "$stage" ] || usage
 mkdir -p verify-output
 log="verify-output/v2-$stage-$(date -u +%Y%m%dT%H%M%SZ).log"
 ( "$stage" ) 2>&1 | tee "$log"

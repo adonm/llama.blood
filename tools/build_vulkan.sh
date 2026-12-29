@@ -10,14 +10,24 @@ if [[ ! -x "$GLSLC" ]]; then
     exit 1
 fi
 
+jobs="${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
+if ! [[ "$jobs" =~ ^[1-9][0-9]*$ ]]; then
+    jobs=4
+fi
+
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+
+mkdir -p "$tmp/jobs"
+job_list="$tmp/job_list.txt"
+: > "$job_list"
 
 compile_spv() {
     local sym="$1"
     local src="$2"
     shift 2
-    "$GLSLC" --target-env=vulkan1.3 -O -I. "$@" "$src" -o "$tmp/$sym.spv"
+    printf '%s\n' "$sym" "$src" "$@" > "$tmp/jobs/$sym.args"
+    printf '%s\n' "$sym" >> "$job_list"
 }
 
 # Quantized embeddings
@@ -62,6 +72,31 @@ compile_spv attn_prefix  attn_prefix.comp
 compile_spv attn_tail    attn_tail.comp
 compile_spv attn_prefill attn_prefill.comp
 compile_spv attn_merge   attn_merge.comp
+
+cat > "$tmp/compile_one.sh" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+sym="$1"
+args=()
+while IFS= read -r line; do
+    args+=("$line")
+done < "$TMP_DIR/jobs/$sym.args"
+src="${args[1]}"
+cmd=("$GLSLC" --target-env=vulkan1.3 -O -I.)
+if (( ${#args[@]} > 2 )); then
+    cmd+=("${args[@]:2}")
+fi
+cmd+=("$src" -o "$TMP_DIR/$sym.spv")
+if ! err="$("${cmd[@]}" 2>&1)"; then
+    printf 'error: glslc failed for %s (%s):\n%s\n' "$sym" "$src" "$err" >&2
+    exit 1
+fi
+SH
+
+if ! GLSLC="$GLSLC" TMP_DIR="$tmp" xargs -P "$jobs" -n 1 bash "$tmp/compile_one.sh" < "$job_list"; then
+    echo "error: one or more Vulkan shader compilations failed" >&2
+    exit 1
+fi
 
 python3 - "$tmp" > "$tmp/kernels_spv.h" <<'PY'
 import glob, os, struct, sys
